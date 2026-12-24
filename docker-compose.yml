@@ -55,6 +55,11 @@ services:
       # a value set in the window overrides it.
       # Runalyze Personal API token (Premium): https://runalyze.com/settings/personal-api
       - RUNALYZE_TOKEN=${RUNALYZE_TOKEN:-}
+      - SH_DATA_SOURCE=${SH_DATA_SOURCE:-runalyze}
+      - GARMIN_API_KEY=${GARMIN_API_KEY:-}
+      - SH_GARMIN_REST_HR=${SH_GARMIN_REST_HR:-}
+      - SH_GARMIN_MAX_HR=${SH_GARMIN_MAX_HR:-}
+      - SH_GARMIN_TRIMP_MODEL=${SH_GARMIN_TRIMP_MODEL:-}
       # §BEAT — cadence playlists (optional module); same fallback pattern, private box only.
       - SPOTIFY_CLIENT_ID=${SPOTIFY_CLIENT_ID:-}
       - SPOTIFY_CLIENT_SECRET=${SPOTIFY_CLIENT_SECRET:-}

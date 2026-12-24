@@ -173,8 +173,8 @@ async function loadShape(){
   const prog = s.effective_vo2max_progress;
   const progTxt = prog==null ? "" : `${prog>=0?"▲":"▼"} ${fmt(Math.abs(prog),2)} trend`;
   tiles.innerHTML =
-    tile("Effective VO₂max", fmt(s.effective_vo2max,1), "ml/kg/min", progTxt, prog>=0?"up":"down",
-      "Maximal oxygen uptake Runalyze estimates from your HR–pace relationship. The single best correlate of endurance performance. Higher is fitter.", "vo2bg", "vo2max") +
+    tile(document.body.dataset.source==="garmin"?"Garmin VO₂max":"Effective VO₂max", fmt(s.effective_vo2max,1), "ml/kg/min", progTxt, prog>=0?"up":"down",
+      "Running VO₂max estimate from the configured data source. Garmin VO₂max is not the same as Runalyze effective VO₂max. The single best correlate of endurance performance. Higher is fitter.", "vo2bg", "vo2max") +
     tile("Fitness", fmt(s.fitness,0), "CTL", s.fitness_pct!=null?`${fmt(s.fitness_pct,0)}% of your all-time max`:"",null,
       "CTL (Chronic Training Load): a 42-day weighted average of daily training load (TRIMP). Your built-up aerobic fitness — slow to gain, slow to lose.", "ctlbg", "fitness") +
     tile("Fatigue", fmt(s.fatigue,0), "ATL", "acute load",null,
@@ -183,7 +183,7 @@ async function loadShape(){
       "TSB (Training Stress Balance) = Fitness − Fatigue. Positive = fresh/tapered; negative = loaded/building. Near a race you want it positive.", "tsbbg", "form");
   // ACWR gauge: value is a RATIO; band 0.8–1.3 on a 0–2 scale. One definition page-wide: ATL ÷ CTL
   // of this same snapshot row — the readiness card's rest-day line divides it the same way, and
-  // Runalyze's own ACWR field (computed on another basis; the schema warns "API mixes units!") can
+  // Source ACWR field (computed on another basis; the schema warns "API mixes units!") can
   // sit visibly off the ratio on the same row. The field only remains as the no-fitness fallback.
   const acwr = s.fitness ? s.fatigue/s.fitness : (s.acwr==null ? null : Number(s.acwr));
   const pct = x => Math.max(0,Math.min(100, x/2*100));
@@ -201,6 +201,7 @@ async function loadShape(){
   // data-quality: flag likely-duplicate activities (inflate Runalyze's fitness/fatigue too)
   const dq=$("#dqbanner");
   let dqhtml="";
+  if(d.data_source==="garmin" && d.missing_run_load>0) dqhtml+=`<div class="dqwarn">Garmin: ${d.missing_run_load} recent run(s) have no valid TRIMP. Training load is incomplete; review heart-rate settings and do not rely on the generated progression until resolved.</div>`;
   const hg=d.health_gap;   // §SH137 — private only: the key is absent on the public box
   if(hg){
     const sd=v=>v ? new Date(String(v).slice(0,10)+"T00:00:00").toLocaleDateString(undefined,{day:"numeric",month:"short"}) : "";
@@ -1645,13 +1646,13 @@ function refreshFirstRun(){
   // resurrect the first-run card on a veteran instance. Only 'removed' means the user took it back.
   const hasObj = OBJECTIVES.some(o=>['upcoming','done','lapsed'].includes(o.status));
   const steps=[
-    {label:"Connect Runalyze", done: TOKEN_OK || HAS_SHAPE,
+    {label:"Connect training source", done: TOKEN_OK || HAS_SHAPE,
      // the token is a secret, but it's now settable in the private Settings window (stored off the
      // public box, applied live) — so this step opens Settings instead of asking for a file edit
-     desc:"Add your Runalyze API token in Settings — it's stored privately and takes effect right away, "+
+     desc:"Add your selected training source API key in Settings — it's stored privately and takes effect right away, "+
           "no restart needed.", act:{id:"fr_keys", text:"Open Settings"}},
     {label:"Pull your training history", done: HAS_SHAPE,
-     desc:"Fetch your activities from Runalyze to build your current shape.",
+     desc:"Fetch your activities from your training source to build your current shape.",
      act:{id:"fr_sync", text:"Sync now"}},
     {label:"Add your first race", done: hasObj,
      desc:"Tell the engine what you are training for, and it builds the plan around it.",
@@ -3539,13 +3540,13 @@ async function loadProjector(){
     if(d.duplicate_count>0 && gap>8){
       $("#ffvalid").innerHTML =
         `<b style="color:var(--warn)">Heads-up:</b> your training history models to CTL <b>${v.modeled.ctl}</b> / `+
-        `ATL <b>${v.modeled.atl}</b>, but Runalyze currently reports ${v.runalyze.ctl}/${v.runalyze.atl}. `+
+        `ATL <b>${v.modeled.atl}</b>, but the stored source snapshot reports ${v.runalyze.ctl}/${v.runalyze.atl}. `+
         `That gap lines up with ${d.duplicate_count} detected duplicate(s) — Runalyze's figure looks inflated by them. `+
         `This chart uses the de-duplicated, history-consistent values; fix the duplicate on Runalyze to reconcile `+
         `(or 🗑 Delete from local copy if you already removed it on Runalyze).`;
     } else {
       $("#ffvalid").innerHTML =
-        `Model validated against Runalyze — today: CTL <b>${v.modeled.ctl}</b> vs ${v.runalyze.ctl}, `+
+        `Model vs stored source snapshot (Garmin uses the same local model; not independent validation) — today: CTL <b>${v.modeled.ctl}</b> vs ${v.runalyze.ctl}, `+
         `ATL <b>${v.modeled.atl}</b> vs ${v.runalyze.atl} (τ ${v.tau_ctl}/${v.tau_atl}d). `+
         `Reconstructed so you have a full curve from one daily snapshot.`;
     }

@@ -24,7 +24,7 @@ document.querySelector('link[rel="manifest"]').setAttribute("href","/manifest.we
 <script>if("serviceWorker" in navigator){window.addEventListener("load",function(){navigator.serviceWorker.register("/sw.js").catch(function(){})})}</script>
 <link rel="stylesheet" href="/static/app.css?v=__SH_VER__">
 __SH_MUSIC_CSS__</head>
-<body data-mtab="today" data-page="__SH_PAGE__">
+<body data-source="__SOURCE_ID__" data-mtab="today" data-page="__SH_PAGE__">
 __SH_DEMOBAR__
   <div class="topbar" role="banner">
     __SH_HUBLINK__
@@ -259,8 +259,8 @@ __SH_DEMOBAR__
       <span id="foot">Spares the horse by being the horse · not synced yet</span>
       <span id="footver" title="Engine version — the release that served this page">v__SH_VER__</span>
       <span class="footlinks">
-        <a class="ralink" href="https://runalyze.com" target="_blank" rel="noopener noreferrer"
-           title="Sparing Horse runs on your Runalyze training data">powered by __RUNALYZE_LOGO__</a>
+        <a class="ralink" href="__SOURCE_URL__" target="_blank" rel="noopener noreferrer"
+           title="Sparing Horse runs on your __SOURCE_LABEL__ training data">powered by __RUNALYZE_LOGO__</a>
       </span>
     </footer>
   </main>

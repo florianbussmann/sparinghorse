@@ -1665,6 +1665,11 @@ def fetch_fit(run_id):
     """The original FIT Runalyze holds for a run (its own REST serves it), or None. Streamed with a
     cap (MUSIC_FIT_MAX_BYTES) rather than buffered whole — an unbounded body has no business being
     read fully into memory just because the server sent a 200."""
+    if S.DATA_SOURCE == "garmin":
+        try:
+            return S.garmin_client().fit(run_id)
+        except Exception:
+            return None
     tok = S.config().runalyze_token
     if not tok:
         return None

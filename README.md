@@ -1,5 +1,7 @@
 # Sparing Horse
 
+> **Personal Garmin fork:** this archive adds an opt-in Garmin Connect Personal API adapter while retaining the upstream Runalyze path and original deterministic engine. Read [GARMIN_SETUP.md](GARMIN_SETUP.md) first for configuration, automated synchronization, differences and verification limits. The upstream sections below describe the original Runalyze mode.
+
 A self-hosted running planner built on [Runalyze](https://runalyze.com). It reads your current shape
 from Runalyze's computed metrics and lays a periodized road from where you are to a goal race. The road
 moves as results come in, in both directions: a rough patch eases it toward a goal you can still reach,

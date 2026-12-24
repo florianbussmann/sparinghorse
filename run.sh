@@ -6,12 +6,12 @@
 #
 # First-time setup on a new machine:
 #   python -m venv venv && venv/bin/pip install -r requirements.txt
-#   cp .env.example .env   # then put your RUNALYZE_TOKEN in .env
+#   cp .env.example .env   # then configure the selected data source in .env
 set -euo pipefail
 cd "$(dirname "$0")"
 
 if [ ! -f .env ]; then
-  echo "No .env found. Run: cp .env.example .env  and add your RUNALYZE_TOKEN" >&2
+  echo "No .env found. Run: cp .env.example .env  and configure your training source credentials" >&2
   exit 1
 fi
 set -a; . ./.env; set +a   # export everything defined in .env

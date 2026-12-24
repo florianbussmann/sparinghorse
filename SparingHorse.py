@@ -116,6 +116,12 @@ from sh_engine import (
 # ── Config ──────────────────────────────────────────────────────────────────
 PORT = int(os.environ.get("SH_PORT", "8770"))
 DB_PATH = Path(os.environ.get("SH_DB", "sparinghorse.db"))
+from sh_sources import GarminSource, SourceError
+DATA_SOURCE = os.environ.get("SH_DATA_SOURCE", "runalyze").strip().lower() or "runalyze"
+if DATA_SOURCE not in ("runalyze", "garmin"):
+    raise ValueError("SH_DATA_SOURCE must be runalyze or garmin")
+_garmin_client = None
+_garmin_client_lock = threading.Lock()
 RUNALYZE_BASE = os.environ.get("RUNALYZE_BASE", "https://runalyze.com/api/v1")
 # The window-settable values (the Runalyze token, the house link, the private URL and the timezone)
 # live in the TECH-4 config snapshot below, not in module globals.
@@ -247,8 +253,39 @@ def _http():
     return _session
 
 # ── Runalyze REST client ────────────────────────────────────────────────────
-class RunalyzeError(RuntimeError):
+class RunalyzeError(SourceError):
     pass
+
+
+def garmin_client():
+    global _garmin_client
+    if READONLY or DEMO:
+        raise RunalyzeError("Garmin access is disabled on public/demo instances")
+    key = _resolve_secret(SECRET_BY_KEY["garmin_api_key"])[0]
+    with _garmin_client_lock:
+        if _garmin_client is None or _garmin_client.key != key:
+            _garmin_client = GarminSource(key)
+        return _garmin_client
+
+
+def source_configured():
+    if READONLY or DEMO:
+        return False
+    if DATA_SOURCE == "garmin":
+        return bool(_resolve_secret(SECRET_BY_KEY["garmin_api_key"])[0])
+    return bool(config().runalyze_token)
+
+
+def ensure_source(db):
+    """A database holds one source only: avoid duplicate workouts and ID collisions."""
+    previous = get_meta(db, "training_data_source")
+    if previous and previous != DATA_SOURCE:
+        raise RunalyzeError("Data source changed: use a new database for the other provider")
+    if not previous:
+        if DATA_SOURCE != "runalyze" and db.execute("SELECT 1 FROM activities LIMIT 1").fetchone():
+            raise RunalyzeError("Existing untagged history: configure a fresh database for Garmin")
+        set_meta(db, "training_data_source", DATA_SOURCE)
+        db.commit()
 
 
 def _get(path, params=None, timeout=25):
@@ -344,6 +381,13 @@ def mcp_call(tool, args):
     """Call an MCP tool, returning its structuredContent. A dead session (non-2xx, non-JSON body, or a
     JSON-RPC error) re-initializes ONCE and retries; a second failure raises RunalyzeError — every
     caller catches it — rather than a KeyError/ValueError from inside the parse."""
+    if DATA_SOURCE == "garmin":
+        if tool != "get_activity_details":
+            raise RunalyzeError("This Runalyze MCP tool has no Garmin equivalent")
+        try:
+            return {"activity": garmin_client().activity_details(args["activity_id"], args.get("include_streams", False))}
+        except SourceError as e:
+            raise RunalyzeError(str(e)) from None
     if not _mcp_session:
         _mcp_init()
     body = {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
@@ -1389,6 +1433,11 @@ def classify_recent(db, days=14, cap=12):
 
 def fetch_activities_page(page=1):
     """One page (100) of activities, newest first. Returns a list."""
+    if DATA_SOURCE == "garmin":
+        try:
+            return garmin_client().activities_page(page)
+        except SourceError as e:
+            raise RunalyzeError(str(e)) from None
     data = _get("activity", {"page": page})
     return data if isinstance(data, list) else data.get("items", data.get("data", []))
 
@@ -2257,6 +2306,8 @@ def _secrets_migrate():
         conn.close()
 
 SECRET_SPEC = [
+    {"key": "garmin_api_key", "env": "GARMIN_API_KEY", "label": "Garmin Personal API key",
+     "help": "From Garmin Connect Personal API Keys. Used when SH_DATA_SOURCE=garmin."},
     {"key": "runalyze_token", "env": "RUNALYZE_TOKEN", "label": "Runalyze API token",
      "help": "From Runalyze → Settings → Personal API. Required to sync your training data."},
     # Suunto Cloud API (partner program) — the three app credentials from apizone.suunto.com. All
@@ -2367,7 +2418,7 @@ def save_secret(key, value):
         print(f"[secrets] write {key} failed: {e}")
         return False, "could not save — check the server log"
     apply_secret_overrides()
-    if key == "runalyze_token":
+    if key in ("runalyze_token", "garmin_api_key"):
         start_scheduler()   # a freshly-set token enables the nightly sync (idempotent; no-op if on)
     return True, None
 
@@ -2390,6 +2441,12 @@ def validate_secret(key):
             print(f"[secrets] validate {key} failed: {e}")
             return "unknown"
     try:
+        if key == "garmin_api_key":
+            try:
+                GarminSource(value)._access()
+                return "valid"
+            except SourceError as e:
+                return "invalid" if "HTTP 401" in str(e) or "HTTP 403" in str(e) else "unknown"
         if key == "runalyze_token":
             r = requests.get(f"{RUNALYZE_BASE}/statistics/current",
                              headers={"token": value, "Accept": "application/json",
@@ -4231,6 +4288,8 @@ def snapshot_shape(db):
     returns while it withholds health data; storing it would make the blank the newest row. It is not
     stored (an earlier row of the same day stays) and the returned copy carries `_withheld: True`. An
     account with no load at all still stores its zero rows."""
+    if DATA_SOURCE == "garmin":
+        return snapshot_garmin(db)
     s = fetch_statistics_current()
     today = datetime.now().strftime("%Y-%m-%d")
     if not s.get("fitness") and not s.get("fatigue"):
@@ -4244,6 +4303,42 @@ def snapshot_shape(db):
         fitness_pct=s.get("fitnessInPercent"), acwr=s.get("acuteChronicWorkloadRatio"),
         marathon_shape=s.get("marathonShape"), hrv_baseline=s.get("hrvBaseline"),
         raw=json.dumps(s, separators=(",", ":")))   # §DIR-3: monotonyValue / trainingStrain not lifted
+    return s
+
+
+
+def snapshot_garmin(db):
+    """Garmin VO2max is a proxy for Runalyze effective VO2max; load is the engine's own TRIMP curve."""
+    today = datetime.now().date()
+    start = today - timedelta(days=365)
+    try:
+        values = garmin_client().vo2_history(start.isoformat(), today.isoformat())
+    except SourceError as e:
+        raise RunalyzeError(str(e)) from None
+    if not values:
+        raise RunalyzeError("No recorded Garmin running VO2max in the last year; cannot initialize pace zones")
+    last_date = max(values)
+    if (today - datetime.fromisoformat(last_date).date()).days > 42:
+        raise RunalyzeError("Garmin running VO2max is older than 42 days; refusing a fresh pace snapshot")
+    vo2 = values[last_date]
+    history = reconstruct_history(db)
+    if not history:
+        raise RunalyzeError("No valid heart-rate-derived TRIMP history; check Garmin HR settings and recordings")
+    modeled = history[-1]
+    s = {"effectiveVO2max": vo2, "fitness": modeled.get("ctl"), "fatigue": modeled.get("atl"),
+         "performance": modeled.get("tsb"), "acuteChronicWorkloadRatio": modeled.get("acwr"),
+         "_source": "garmin", "_vo2_date": last_date, "_load_source": "local_banister_trimp"}
+    # Persist real dated VO2 measurements for the engine's historical trend, never backfill invented VO2.
+    for day, point in values.items():
+        prev = db.execute("SELECT raw FROM shape_snapshots WHERE snapshot_date=?", (day,)).fetchone()
+        if not prev:
+            m = next((h for h in history if h["date"] == day), {})
+            upsert_shape_snapshot(db, day, effective_vo2max=point, fitness=m.get("ctl"),
+                                  fatigue=m.get("atl"), performance=m.get("tsb"), acwr=m.get("acwr"),
+                                  raw=json.dumps({"_source":"garmin","_vo2_date":day,"_load_source":"local_banister_trimp"}))
+    upsert_shape_snapshot(db, today.isoformat(), effective_vo2max=vo2, fitness=s["fitness"],
+                          fatigue=s["fatigue"], performance=s["performance"], acwr=s["acuteChronicWorkloadRatio"],
+                          raw=json.dumps(s))
     return s
 
 
@@ -4347,7 +4442,7 @@ def health_staleness(series, today=None):
             days = (td - _date(last["date"])).days
         except (KeyError, TypeError, ValueError):
             continue                                     # unparseable date: no cue, not a broken page
-        watched = marker in HEALTH_SYNCED_MARKERS and last.get("source") == "runalyze"
+        watched = marker in HEALTH_SYNCED_MARKERS and last.get("source") in ("runalyze", "garmin")
         out[marker] = {"last": last["date"], "days": days, "watched": watched,
                        "stale": bool(watched and days > HEALTH_STALE_DAYS)}
         if out[marker]["stale"]:
@@ -4435,6 +4530,16 @@ def sync_health_metrics(db, backfill=False):
     end = datetime.now().date()
     start = "2015-01-01" if backfill else (end - timedelta(days=60)).isoformat()
     out = {}
+    if DATA_SOURCE == "garmin":
+        # One year on initial/backfill; regular sync refreshes the last 60 days.
+        start = (end - timedelta(days=365 if backfill else 60)).isoformat()
+        for marker, day, value in garmin_client().wellness(start, end.isoformat()):
+            db.execute("INSERT INTO health_markers (marker,date,value,source,note) VALUES (?,?,?,?,?) "
+                       "ON CONFLICT(marker,date) DO UPDATE SET value=excluded.value, source=excluded.source, note=excluded.note "
+                       "WHERE health_markers.source='garmin'", (marker, day, value, "garmin", "Garmin Connect"))
+            out[marker] = out.get(marker,0) + 1
+        db.commit()
+        return out
     for marker, (tool, field) in HEALTH_SYNC.items():
         try:
             res = mcp_call(tool, {"start_date": start, "end_date": end.isoformat()})
@@ -4497,6 +4602,9 @@ def run_sync(backfill=False):
     stops at the first already-known page and can never reach older history behind it."""
     db = connect_db()
     try:
+        ensure_source(db)
+        if DATA_SOURCE == "garmin" and not get_meta(db, "last_sync"):
+            backfill = True
         act = sync_activities(db, backfill=backfill)
         latest_profile = None
         if act.get("added") or act.get("refreshed"):
@@ -4506,7 +4614,8 @@ def run_sync(backfill=False):
                 latest_profile = None
         shape = snapshot_shape(db)
         try:                                    # §SH137 — the page's heart-rate-gap flag; never fail the sync
-            _note_health_gap(db, act, bool(shape.get("_withheld")))
+            if DATA_SOURCE == "runalyze":
+                _note_health_gap(db, act, bool(shape.get("_withheld")))
         except Exception as e:
             print(f"[sync] health-gap flag: {e}")
         try:                                    # watch metrics are a nice-to-have — never fail the sync
@@ -9273,7 +9382,7 @@ def healthz():
     last_ok = get_meta(db, "sched:last_ok")
     fails = _sched_fail_count(db)
     unwritable = db_unwritable()
-    out = dict(ok=not unwritable, token_configured=bool(config().runalyze_token), db=DB_PATH.exists(),
+    out = dict(ok=not unwritable, token_configured=source_configured(), db=DB_PATH.exists(),
                readonly=READONLY, consecutive_failures=fails)
     if not READONLY:     # the public box never reports the private box's write state
         out["db_writable"] = not unwritable
@@ -9365,6 +9474,10 @@ def api_shape():
         duplicates=dup_rows,
         ignored=[dict(r) for r in ignored],
         health_gap=_health_gap_view(db),
+        data_source=DATA_SOURCE,
+        missing_run_load=db.execute("SELECT COUNT(*) FROM activities WHERE " + RUN_FAMILY_SQL +
+                                    " AND date >= ? AND trimp IS NULL",
+                                    ((datetime.now().date()-timedelta(days=42)).isoformat(),)).fetchone()[0],
     )
     # §PV — `latest` is a whole snapshot ROW: it carried `raw`, the entire upstream payload (HRV
     # baseline + normal range, easy-TRIMP bands, rest-day counts), out to the public box, and
@@ -10450,6 +10563,13 @@ def api_plan_generate():
     writes no row (0.55.1): eight concurrent clicks used to mean eight identical plan versions and a
     "last change" diff pointing at nothing."""
     db = get_db()
+    if DATA_SOURCE == "garmin" and not DEMO:
+        snap = latest_snapshot(db)
+        missing = db.execute("SELECT COUNT(*) FROM activities WHERE " + RUN_FAMILY_SQL +
+                             " AND date >= ? AND trimp IS NULL",
+                             ((datetime.now().date()-timedelta(days=42)).isoformat(),)).fetchone()[0]
+        if missing or not snap or snap["snapshot_date"] < (datetime.now().date()-timedelta(days=2)).isoformat():
+            return jsonify(ok=False, error="Garmin data is incomplete or stale. Sync and resolve missing run HR/TRIMP before generating a plan."), 400
     with _plan_lock:
         seed_objectives(db)
         plan = regenerate(db, skip_if_unchanged=True)
@@ -11538,7 +11658,10 @@ def _render_app(page="dash"):
             # "</script>" (e.g. a raw env SH_PRIVATE_URL that bypassed validate_setting) can't close
             # the inline <script> and inject markup into the (public) page.
             .replace("__SH_PRIVATE_URL__", json.dumps(cfg.private_url).replace("</", "<\\/"))
-            .replace("__RUNALYZE_LOGO__", RUNALYZE_LOGO_SVG)
+            .replace("__RUNALYZE_LOGO__", "Garmin Connect" if DATA_SOURCE == "garmin" else RUNALYZE_LOGO_SVG)
+            .replace("__SOURCE_URL__", "https://connect.garmin.com" if DATA_SOURCE == "garmin" else "https://runalyze.com")
+            .replace("__SOURCE_LABEL__", "Garmin Connect" if DATA_SOURCE == "garmin" else "Runalyze")
+            .replace("__SOURCE_ID__", DATA_SOURCE)
             # §RB — one document, two pages: <body data-page> selects the dashboard (status) or the
             # /runs explorer (look-up); CSS shows each page's sections, JS gates its loaders. Keeps
             # the single-file SPA while the explorer surfaces get their own URL.
@@ -11667,6 +11790,11 @@ def _daily_replan():
     try:
         if not db.execute("SELECT 1 FROM plans LIMIT 1").fetchone():
             return
+        if DATA_SOURCE == "garmin" and db.execute(
+            "SELECT 1 FROM activities WHERE " + RUN_FAMILY_SQL + " AND trimp IS NULL AND date >= ? LIMIT 1",
+            ((datetime.now().date()-timedelta(days=42)).isoformat(),)).fetchone():
+            print("[scheduler] Garmin run load incomplete; skipped automatic progression")
+            return
         out = regenerate(db)   # saves a new version (save_plan commits)
         print("[scheduler] plan refreshed (daily re-plan)" if out.get("ok")
               else f"[scheduler] plan refresh skipped: {out.get('error')}")
@@ -11685,7 +11813,7 @@ BACKUP_PUSH = (os.environ.get("SH_BACKUP_PUSH") or "").strip()
 # hook has no business seeing (the Runalyze token, passphrase and session/secrets store material)
 # so a compromised or careless hook script cannot exfiltrate them alongside the backup.
 # The retired Claude key stays listed: a host .env written before SH-88 may still export it.
-BACKUP_HOOK_ENV_DROP = frozenset({"RUNALYZE_TOKEN", "ANTHROPIC_API_KEY", "SH_PASSPHRASE", "SH_SECRET_KEY",
+BACKUP_HOOK_ENV_DROP = frozenset({"GARMIN_API_KEY", "RUNALYZE_TOKEN", "ANTHROPIC_API_KEY", "SH_PASSPHRASE", "SH_SECRET_KEY",
                                    "SH_SECRETS_DB", "SH_SECRETS_KEY_FILE"})
 
 
@@ -11841,7 +11969,8 @@ def _nightly_job_once(kind="nightly"):
     # §6b — recompute against today even if the sync failed: advancing the plan's date and
     # §6e banking needs no fresh pull, so a flaky Runalyze night must not also freeze the plan.
     try:
-        _daily_replan()
+        if DATA_SOURCE != "garmin" or ok:
+            _daily_replan()
     except Exception as e:
         print(f"[scheduler] daily re-plan failed: {e}")
     # §TR — the re-plan has just replaced last night's forecast, so score what became settled
@@ -11938,7 +12067,7 @@ def _scheduler_loop(hhmm):
 def start_scheduler():
     """Start the nightly sync thread — only on a writable, tokened instance, and only once."""
     global _scheduler_started
-    if _scheduler_started or READONLY or not config().runalyze_token:
+    if _scheduler_started or READONLY or not source_configured():
         return
     if os.environ.get("SH_SCHEDULE", "1").lower() not in ("1", "true", "yes"):
         return
@@ -13062,5 +13191,5 @@ if __name__ == "__main__":
               f"# private console, no token, fully populated")
         sys.exit(0)
     print(f"Sparing Horse → http://127.0.0.1:{PORT}  "
-          f"(token {'set' if config().runalyze_token else 'MISSING'})")
+          f"(source {DATA_SOURCE}; token {'set' if source_configured() else 'MISSING'})")
     app.run(host="127.0.0.1", port=PORT, debug=False)
