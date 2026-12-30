@@ -2903,8 +2903,10 @@ def track_pool(conn):
 
 # ── The plan's sessions, and building one playlist ───────────────────────────
 def upcoming_sessions(plan, today, days=MUSIC_UPCOMING_DAYS):
-    """The next `days` of plan sessions (today inclusive) plus the race, wherever it sits. Rest days
-    and sessions without distance are left out: there is nothing to play them."""
+    """The next `days` of plan sessions (today inclusive) plus any race ahead, wherever it sits. Rest
+    days and sessions without distance are left out: there is nothing to play them. So is a race
+    already run: it keeps its place on the road (0.103.1), and as the earliest date in the list it held
+    the page's "Next run" after it was over."""
     if not plan:
         return []
     end = (today + timedelta(days=days - 1)).isoformat()
@@ -2914,7 +2916,7 @@ def upcoming_sessions(plan, today, days=MUSIC_UPCOMING_DAYS):
             d = s.get("date")
             if not d or s.get("kind") == "rest" or not (s.get("km") or 0):
                 continue
-            if (today.isoformat() <= d <= end) or s.get("race"):
+            if d >= today.isoformat() and (d <= end or s.get("race")):
                 k = session_key(s)
                 if k in seen:
                     continue
